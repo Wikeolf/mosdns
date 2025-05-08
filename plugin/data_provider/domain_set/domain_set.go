@@ -26,6 +26,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/domain"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider"
 	"os"
+	"sync"
 )
 
 const PluginType = "domain_set"
@@ -49,18 +50,37 @@ type Args struct {
 }
 
 var _ data_provider.DomainMatcherProvider = (*DomainSet)(nil)
+var _ data_provider.WriteableDomainMatcherProvider = (*DomainSet)(nil)
 
 type DomainSet struct {
 	mg []domain.Matcher[struct{}]
+	lock sync.RWMutex
 }
 
 func (d *DomainSet) GetDomainMatcher() domain.Matcher[struct{}] {
+	d.lock.RLock()
+	defer d.lock.RUnlock()
 	return MatcherGroup(d.mg)
+}
+
+func (d *DomainSet) Add(exps []string, m *domain.MixMatcher[struct{}]) error {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+
+	if err := LoadExps(exps, m); err != nil {
+		return err
+	}
+	if m.Len() > 0 {
+		d.mg = append(d.mg, m)
+	}
+	return nil
 }
 
 // NewDomainSet inits a DomainSet from given args.
 func NewDomainSet(bp *coremain.BP, args *Args) (*DomainSet, error) {
-	ds := &DomainSet{}
+	ds := &DomainSet{
+		lock: sync.RWMutex{},
+	}
 
 	m := domain.NewDomainMixMatcher()
 	if err := LoadExpsAndFiles(args.Exps, args.Files, m); err != nil {
