@@ -31,7 +31,6 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/domain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/netlist"
-	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
@@ -50,10 +49,10 @@ func init() {
 }
 
 type Args struct {
-	FakeResolver string `yaml:"fake_resolver"`// FakeIP resolver
-	RealResolver string `yaml:"real_resolver"`// RealIP resolver
-	DomainSet string `yaml:"domain_set"`// 已知域名集合，如果域名在此集合中，将直接使用RealIP解析
-	IPMatcher string `yaml:"ip_matcher"`// IP匹配器，用于检查RealIP是否在特定IP集合中
+	FakeResolver string `yaml:"fake_resolver"` // FakeIP resolver
+	RealResolver string `yaml:"real_resolver"` // RealIP resolver
+	DomainSet    string `yaml:"domain_set"`    // 已知域名集合，如果域名在此集合中，将直接使用RealIP解析
+	IPMatcher    string `yaml:"ip_matcher"`    // IP匹配器，用于检查RealIP是否在特定IP集合中
 }
 
 type forwardFakeIP struct {
@@ -73,19 +72,19 @@ func newForwardFakeIPPlugin(bp *coremain.BP, args *Args) (*forwardFakeIP, error)
 	if len(args.FakeResolver) == 0 || len(args.RealResolver) == 0 {
 		return nil, errors.New("args missing fake_resolver or real_resolver")
 	}
-	
+
 	// 获取FakeIP解析器
 	fr := sequence.ToExecutable(bp.M().GetPlugin(args.FakeResolver))
 	if fr == nil {
 		return nil, fmt.Errorf("can not find fake resolver executable %s", args.FakeResolver)
 	}
-	
+
 	// 获取RealIP解析器
 	rr := sequence.ToExecutable(bp.M().GetPlugin(args.RealResolver))
 	if rr == nil {
 		return nil, fmt.Errorf("can not find real resolver executable %s", args.RealResolver)
 	}
-	
+
 	var ds data_provider.WriteableDomainMatcherProvider
 	if len(args.DomainSet) > 0 {
 		provider, _ := bp.M().GetPlugin(args.DomainSet).(data_provider.WriteableDomainMatcherProvider)
@@ -96,7 +95,7 @@ func newForwardFakeIPPlugin(bp *coremain.BP, args *Args) (*forwardFakeIP, error)
 	} else {
 		return nil, errors.New("domain_set is required")
 	}
-	
+
 	var ipm netlist.Matcher
 	if len(args.IPMatcher) > 0 {
 		provider, _ := bp.M().GetPlugin(args.IPMatcher).(data_provider.IPMatcherProvider)
@@ -107,7 +106,7 @@ func newForwardFakeIPPlugin(bp *coremain.BP, args *Args) (*forwardFakeIP, error)
 	} else {
 		return nil, errors.New("ip_matcher is required")
 	}
-	
+
 	s := &forwardFakeIP{
 		logger:       bp.L(),
 		fakeResolver: fr,
@@ -136,34 +135,34 @@ func (f *forwardFakeIP) doForward(ctx context.Context, qCtx *query_context.Conte
 			}
 		}
 	}
-	
+
 	// 如果域名在已知集合中，直接使用RealResolver
 	if isDomainInSet {
 		return f.realResolver.Exec(ctx, qCtx)
 	}
-	
+
 	// 否则同时调用两个resolver
 	qCtxR := qCtx.Copy()
 	respChan := make(chan *dns.Msg, 1)
 	doneChan := make(chan struct{})
 	defer close(doneChan)
-	
+
 	// 启动RealIP解析协程
 	go func() {
 		ctx, cancel := makeDdlCtx(ctx, defaultParallelTimeout)
 		defer cancel()
-		
+
 		err := f.realResolver.Exec(ctx, qCtxR)
 		if err != nil {
 			f.logger.Debug("real resolver error", qCtxR.InfoField(), zap.Error(err))
 			return
 		}
-		
+
 		r := qCtxR.R()
 		if r == nil {
 			return
 		}
-		
+
 		// 检查RealIP是否在指定的IP集合中
 		if f.ipMatcher != nil {
 			matched := false
@@ -183,20 +182,20 @@ func (f *forwardFakeIP) doForward(ctx context.Context, qCtx *query_context.Conte
 					break
 				}
 			}
-			
+
 			// 如果IP匹配，将域名添加到domain_set
 			if matched {
 				f.addDomainToSet(qCtx.Q())
 			}
 		}
-		
+
 		// 将RealIP结果发送到通道
 		select {
 		case respChan <- r:
 		case <-doneChan:
 		}
 	}()
-	
+
 	// 主线程走FakeIP解析
 	err := f.fakeResolver.Exec(ctx, qCtx)
 	if err != nil {
@@ -209,7 +208,7 @@ func (f *forwardFakeIP) doForward(ctx context.Context, qCtx *query_context.Conte
 			return context.Cause(ctx)
 		}
 	}
-	
+
 	// FakeIP解析成功，直接返回结果
 	return nil
 }
@@ -218,21 +217,21 @@ func (f *forwardFakeIP) addDomainToSet(q *dns.Msg) {
 	if f.domainSet == nil || len(q.Question) == 0 {
 		return
 	}
-	
+
 	// 获取第一个问题的域名
 	domainName := q.Question[0].Name
-	
+
 	// 添加到domain_set
 	f.lock.Lock()
 	defer f.lock.Unlock()
-	
-	m := domain.NewDomainMixMatcher[struct{}]()
+
+	m := domain.NewDomainMixMatcher()
 	err := m.Add(domainName, struct{}{})
 	if err != nil {
 		f.logger.Error("failed to add domain to matcher", zap.String("domain", domainName), zap.Error(err))
 		return
 	}
-	
+
 	err = f.domainSet.Add([]string{domainName}, m)
 	if err != nil {
 		f.logger.Error("failed to add domain to domain_set", zap.String("domain", domainName), zap.Error(err))
