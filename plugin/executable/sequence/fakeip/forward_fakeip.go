@@ -336,6 +336,7 @@ func (f *forwardFakeIP) addDomainToSet(q *dns.Msg) error {
 	defer f.lock.Unlock()
 
 	m := domain.NewDomainMixMatcher()
+	m.SetDefaultMatcher(domain.MatcherFull)
 	err := m.Add(domainName, struct{}{})
 	if err != nil {
 		f.logger.Error("failed to add domain to matcher", zap.String("domain", domainName), zap.Error(err))
