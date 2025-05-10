@@ -232,58 +232,96 @@ func (f *forwardFakeIP) Exec(ctx context.Context, qCtx *query_context.Context) e
 	return f.doForward(ctx, qCtx)
 }
 
+// getDomainType 确定域名应该使用哪种类型的解析方法
+func (f *forwardFakeIP) getDomainType(domainName string) string {
+	// 优先检查是否在RealIP域名集中
+	if f.domainSet != nil {
+		if _, ok := f.domainSet.GetDomainMatcher().Match(domainName); ok {
+			return "real"
+		}
+	}
+
+	// 其次检查是否在FakeIP域名集中
+	if f.fakeIPDomainSet != nil {
+		if _, ok := f.fakeIPDomainSet.GetDomainMatcher().Match(domainName); ok {
+			return "fake"
+		}
+	}
+
+	// 都不在，需要双解析
+	return "dual"
+}
+
+// execDirectResolver 执行直接解析（根据类型使用Real或Fake解析器）
+func (f *forwardFakeIP) execDirectResolver(ctx context.Context, qCtx *query_context.Context, resolverType string) error {
+	var resolver sequence.Executable
+	switch resolverType {
+	case "real":
+		resolver = f.realResolver
+		f.directRealResolveTotal.Inc()
+	case "fake":
+		resolver = f.fakeResolver
+		f.directFakeResolveTotal.Inc()
+	default:
+		return fmt.Errorf("unknown resolver type: %s", resolverType)
+	}
+
+	return resolver.Exec(ctx, qCtx)
+}
+
+// checkIPAndLearnDomain 检查RealIP并根据结果学习域名
+func (f *forwardFakeIP) checkIPAndLearnDomain(r *dns.Msg) bool {
+	// 检查RealIP是否在指定的IP集合中
+	if f.ipMatcher == nil {
+		return false
+	}
+
+	matched := false
+	for _, rr := range r.Answer {
+		var ip net.IP
+		switch rr := rr.(type) {
+		case *dns.A:
+			ip = rr.A
+		case *dns.AAAA:
+			ip = rr.AAAA
+		default:
+			continue
+		}
+
+		addr, ok := netip.AddrFromSlice(ip)
+		if ok && f.ipMatcher.Match(addr) {
+			matched = true
+			f.realResolverMatchedTotal.Inc()
+			break
+		}
+	}
+
+	// 返回是否匹配，外部根据结果决定加入哪个域名集
+	return matched
+}
+
 func (f *forwardFakeIP) doForward(ctx context.Context, qCtx *query_context.Context) error {
-	// 增加查询总数
+	// 统计查询总数
 	f.queryTotal.Inc()
 
-	// 首先检查域名是否在两个域名集合中
-	var isDomainInRealSet, isDomainInFakeSet bool
-	domainName := ""
-
 	// 获取查询的域名
-	if len(qCtx.Q().Question) > 0 {
-		domainName = qCtx.Q().Question[0].Name
-	}
-
-	// 检查域名是否在RealIP域名集中
-	if f.domainSet != nil {
-		domainMatcher := f.domainSet.GetDomainMatcher()
-		if _, ok := domainMatcher.Match(domainName); ok {
-			isDomainInRealSet = true
-		}
-	}
-
-	// 检查域名是否在FakeIP域名集中
-	if !isDomainInRealSet && f.fakeIPDomainSet != nil {
-		domainMatcher := f.fakeIPDomainSet.GetDomainMatcher()
-		if _, ok := domainMatcher.Match(domainName); ok {
-			isDomainInFakeSet = true
-		}
-	}
-
-	// 如果域名在RealIP域名集中，直接使用RealResolver
-	if isDomainInRealSet {
-		f.directRealResolveTotal.Inc()
-		err := f.realResolver.Exec(ctx, qCtx)
-		if err != nil {
-			return err
-		}
+	if len(qCtx.Q().Question) == 0 {
+		f.logger.Debug("query has no question")
 		return nil
 	}
+	domainName := qCtx.Q().Question[0].Name
 
-	// 如果域名在FakeIP域名集中，直接使用FakeResolver
-	if isDomainInFakeSet {
-		f.directFakeResolveTotal.Inc()
-		err := f.fakeResolver.Exec(ctx, qCtx)
-		if err != nil {
-			return err
-		}
-		return nil
+	// 确定域名应该使用的解析方法
+	resolverType := f.getDomainType(domainName)
+
+	// 如果域名在已知集合中，直接使用相应解析器
+	if resolverType == "real" || resolverType == "fake" {
+		return f.execDirectResolver(ctx, qCtx, resolverType)
 	}
 
-	// 否则同时调用两个resolver（双解析）
+	// 执行双解析
 	f.dualResolveTotal.Inc()
-	qCtxR := qCtx.Copy()
+	qCtxR := qCtx.Copy() // 复制查询上下文用于RealIP解析
 	respChan := make(chan *dns.Msg, 1)
 	doneChan := make(chan struct{})
 	defer close(doneChan)
@@ -293,8 +331,8 @@ func (f *forwardFakeIP) doForward(ctx context.Context, qCtx *query_context.Conte
 		ctx, cancel := makeDdlCtx(ctx, defaultParallelTimeout)
 		defer cancel()
 
-		err := f.realResolver.Exec(ctx, qCtxR)
-		if err != nil {
+		// 执行RealIP解析
+		if err := f.realResolver.Exec(ctx, qCtxR); err != nil {
 			f.logger.Debug("real resolver error", qCtxR.InfoField(), zap.Error(err))
 			return
 		}
@@ -304,57 +342,36 @@ func (f *forwardFakeIP) doForward(ctx context.Context, qCtx *query_context.Conte
 			return
 		}
 
-		// 检查RealIP是否在指定的IP集合中
-		if f.ipMatcher != nil {
-			matched := false
-			for _, rr := range r.Answer {
-				var ip net.IP
-				switch rr := rr.(type) {
-				case *dns.A:
-					ip = rr.A
-				case *dns.AAAA:
-					ip = rr.AAAA
-				default:
-					continue
-				}
-				addr, ok := netip.AddrFromSlice(ip)
-				if ok && f.ipMatcher.Match(addr) {
-					matched = true
-					f.realResolverMatchedTotal.Inc()
-					break
-				}
-			}
+		// 检查IP并学习域名
+		matched := f.checkIPAndLearnDomain(r)
 
-			// 如果IP匹配，将域名添加到domain_set
-			if matched {
-				if err := f.addDomainTo(qCtx.Q(), f.domainSet, "domain_set"); err != nil {
-					f.domainLearnFailedTotal.Inc()
-				} else {
-					f.domainLearnTotal.Inc()
-				}
+		// 根据匹配结果决定添加到哪个域名集
+		if matched {
+			// IP匹配，添加到RealIP域名集
+			if err := f.addDomainTo(qCtx.Q(), f.domainSet, "domain_set"); err != nil {
+				f.domainLearnFailedTotal.Inc()
 			} else {
-				// 如果IP不匹配，将域名添加到fakeIPDomainSet
-				if f.fakeIPDomainSet != nil {
-					if err := f.addDomainTo(qCtx.Q(), f.fakeIPDomainSet, "fakeip_domain_set"); err != nil {
-						f.fakeipDomainLearnFailedTotal.Inc()
-					} else {
-						f.fakeipDomainLearnTotal.Inc()
-					}
-				}
+				f.domainLearnTotal.Inc()
+			}
+		} else if f.fakeIPDomainSet != nil {
+			// IP不匹配，添加到FakeIP域名集
+			if err := f.addDomainTo(qCtx.Q(), f.fakeIPDomainSet, "fakeip_domain_set"); err != nil {
+				f.fakeipDomainLearnFailedTotal.Inc()
+			} else {
+				f.fakeipDomainLearnTotal.Inc()
 			}
 		}
 
-		// 将RealIP结果发送到通道
+		// 发送响应
 		select {
 		case respChan <- r:
 		case <-doneChan:
 		}
 	}()
 
-	// 主线程走FakeIP解析
-	err := f.fakeResolver.Exec(ctx, qCtx)
-	if err != nil {
-		// 如果FakeIP解析失败，尝试等待RealIP结果
+	// 主线程执行FakeIP解析
+	if err := f.fakeResolver.Exec(ctx, qCtx); err != nil {
+		// FakeIP解析失败，尝试等待RealIP结果
 		select {
 		case r := <-respChan:
 			qCtx.SetResponse(r)
