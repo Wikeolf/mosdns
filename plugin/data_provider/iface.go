@@ -31,6 +31,7 @@ type DomainMatcherProvider interface {
 type WriteableDomainMatcherProvider interface {
 	GetDomainMatcher() domain.Matcher[struct{}]
 	Add(exps []string, m *domain.MixMatcher[struct{}]) error
+	Len() int
 }
 
 type IPMatcherProvider interface {

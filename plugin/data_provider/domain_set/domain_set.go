@@ -22,11 +22,12 @@ package domain_set
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"sync"
+
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/domain"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider"
-	"os"
-	"sync"
 )
 
 const PluginType = "domain_set"
@@ -53,7 +54,7 @@ var _ data_provider.DomainMatcherProvider = (*DomainSet)(nil)
 var _ data_provider.WriteableDomainMatcherProvider = (*DomainSet)(nil)
 
 type DomainSet struct {
-	mg []domain.Matcher[struct{}]
+	mg   []domain.Matcher[struct{}]
 	lock sync.RWMutex
 }
 
@@ -61,6 +62,21 @@ func (d *DomainSet) GetDomainMatcher() domain.Matcher[struct{}] {
 	d.lock.RLock()
 	defer d.lock.RUnlock()
 	return MatcherGroup(d.mg)
+}
+
+// Len 返回域名集合中的域名数量总和
+func (d *DomainSet) Len() int {
+	d.lock.RLock()
+	defer d.lock.RUnlock()
+
+	total := 0
+	for _, m := range d.mg {
+		// 尝试获取匹配器的长度
+		if lenGetter, ok := m.(interface{ Len() int }); ok {
+			total += lenGetter.Len()
+		}
+	}
+	return total
 }
 
 func (d *DomainSet) Add(exps []string, m *domain.MixMatcher[struct{}]) error {
