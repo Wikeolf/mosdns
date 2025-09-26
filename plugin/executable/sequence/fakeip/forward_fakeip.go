@@ -309,6 +309,13 @@ func (f *forwardFakeIP) doForward(ctx context.Context, qCtx *query_context.Conte
 		f.logger.Debug("query has no question")
 		return nil
 	}
+
+	// 检查请求类型，如果不是A/AAAA，则直接使用realResolver
+	question := qCtx.Q().Question[0]
+	if question.Qtype != dns.TypeA && question.Qtype != dns.TypeAAAA {
+		return f.realResolver.Exec(ctx, qCtx)
+	}
+
 	domainName := qCtx.Q().Question[0].Name
 
 	// 确定域名应该使用的解析方法
