@@ -28,6 +28,12 @@ type DomainMatcherProvider interface {
 	GetDomainMatcher() domain.Matcher[struct{}]
 }
 
+type WriteableDomainMatcherProvider interface {
+	GetDomainMatcher() domain.Matcher[struct{}]
+	Add(exps []string, m *domain.MixMatcher[struct{}]) error
+	Len() int
+}
+
 type IPMatcherProvider interface {
 	GetIPMatcher() netlist.Matcher
 }
