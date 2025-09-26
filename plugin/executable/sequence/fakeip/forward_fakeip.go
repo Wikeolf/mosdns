@@ -304,6 +304,13 @@ func (f *forwardFakeIP) doForward(ctx context.Context, qCtx *query_context.Conte
 	// 统计查询总数
 	f.queryTotal.Inc()
 
+	// 放行A/AAAA以外的请求
+	question := qCtx.Q().Question[0]
+	if question.Qtype != dns.TypeA && question.Qtype != dns.TypeAAAA {
+		f.directRealResolveTotal.Inc()
+		return f.realResolver.Exec(ctx, qCtx)
+	}
+
 	// 获取查询的域名
 	if len(qCtx.Q().Question) == 0 {
 		f.logger.Debug("query has no question")
