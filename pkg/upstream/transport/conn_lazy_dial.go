@@ -19,6 +19,7 @@ type lazyDnsConn struct {
 	closed             bool
 	reservedQuery      int
 	dialFinished       chan struct{}
+	dialWorkerDone     chan struct{}
 	c                  DnsConn
 	dialErr            error
 
@@ -38,6 +39,7 @@ func newLazyDnsConn(
 	dialTimeout time.Duration,
 	maxConcurrentQueryWhileDialing int, // must be valid, no default value
 	logger *zap.Logger, // must non-nil
+	bounded bool, // dial initiated by a bounded background caller
 ) *lazyDnsConn {
 	if dialTimeout <= 0 {
 		dialTimeout = defaultDialTimeout
@@ -47,13 +49,19 @@ func newLazyDnsConn(
 		maxConcurrentQuery: maxConcurrentQueryWhileDialing,
 		cancelDial:         cancelDial,
 		dialFinished:       make(chan struct{}),
+		dialWorkerDone:     make(chan struct{}),
 	}
 
 	go func() {
+		defer close(lc.dialWorkerDone)
 		dc, err := dial(dialCtx)
 		cancelDial()
 		if err != nil {
-			logger.Check(zap.WarnLevel, "failed to dial dns conn").Write(zap.Error(err))
+			level := zap.WarnLevel
+			if bounded {
+				level = zap.DebugLevel
+			}
+			logger.Check(level, "failed to dial dns conn").Write(zap.Error(err))
 		}
 		lc.mu.Lock()
 		if lc.closed { // lc was closed and dial was canceled

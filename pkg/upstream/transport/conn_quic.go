@@ -7,6 +7,7 @@ import (
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
+	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/quic-go/quic-go"
 )
 
@@ -104,6 +105,14 @@ func (ote *quicReservedExchanger) ExchangeReserved(ctx context.Context, q []byte
 	select {
 	case <-ctx.Done():
 		stream.CancelRead(_DOQ_REQUEST_CANCELLED)
+		if query_context.IsBoundedWork(ctx) {
+			// CancelRead unblocks the stream reader. Join it before returning
+			// the learning slot and release any response racing cancellation.
+			r := <-rc
+			if r.resp != nil {
+				pool.ReleaseBuf(r.resp)
+			}
+		}
 		return nil, context.Cause(ctx)
 	case r := <-rc:
 		resp := r.resp

@@ -35,6 +35,7 @@ import (
 
 	"github.com/IrineSistiana/mosdns/v5/mlog"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
+	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream/bootstrap"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream/doh"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream/transport"
@@ -408,7 +409,9 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 		}
 
 		var t http.RoundTripper
-		var addonCloser io.Closer
+		var boundedRT http.RoundTripper
+		var boundedTransport *http.Transport
+		var addonClosers []io.Closer
 		if opt.EnableHTTP3 {
 			udpBootstrap, err := newUdpAddrResolveFunc(defaultPort)
 			if err != nil {
@@ -426,49 +429,116 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			quicConfig := newDefaultClientQuicConfig()
 			quicConfig.MaxIdleTimeout = idleConnTimeout
 
+			defer closeIfFuncErr(conn)
 			defer closeIfFuncErr(quicTransport)
-			addonCloser = quicTransport
-			t = &http3.RoundTripper{
-				TLSClientConfig: opt.TLSConfig,
-				QUICConfig:      quicConfig,
-				Dial: func(ctx context.Context, _ string, tlsCfg *tls.Config, cfg *quic.Config) (quic.EarlyConnection, error) {
-					ua, err := udpBootstrap(ctx)
-					if err != nil {
-						return nil, err
-					}
-					return quicTransport.DialEarly(ctx, ua, tlsCfg, cfg)
-				},
-				MaxResponseHeaderBytes: 4 * 1024,
+			newHTTP3Transport := func() *http3.RoundTripper {
+				return &http3.RoundTripper{
+					TLSClientConfig: opt.TLSConfig,
+					QUICConfig:      quicConfig.Clone(),
+					Dial: func(ctx context.Context, _ string, tlsCfg *tls.Config, cfg *quic.Config) (quic.EarlyConnection, error) {
+						ctx, finish, err := doh.BeginBoundedDial(ctx)
+						if err != nil {
+							return nil, err
+						}
+						defer finish()
+						ua, err := udpBootstrap(ctx)
+						if err != nil {
+							return nil, err
+						}
+						c, err := quicTransport.DialEarly(ctx, ua, tlsCfg, cfg)
+						if err == nil && query_context.IsBoundedWork(ctx) {
+							// Join the handshake rather than leave it running
+							// after the bounded request releases its slot.
+							select {
+							case <-c.HandshakeComplete():
+							case <-ctx.Done():
+								_ = c.CloseWithError(0, "")
+								return nil, context.Cause(ctx)
+							case <-c.Context().Done():
+								return nil, context.Cause(c.Context())
+							}
+						}
+						return c, err
+					},
+					MaxResponseHeaderBytes: 4 * 1024,
+				}
 			}
+			// An HTTP/3 transport shares a pending dial between its requests.
+			// Keep learning and foreground clients in different pools so a
+			// canceled learning handshake cannot fail a foreground query.
+			normalH3, boundedH3 := newHTTP3Transport(), newHTTP3Transport()
+			t, boundedRT = normalH3, boundedH3
+			addonClosers = []io.Closer{normalH3, boundedH3, quicTransport, conn}
 		} else {
 			tcpDialer, err := newTcpDialer(false, defaultPort)
 			if err != nil {
 				return nil, fmt.Errorf("failed to init tcp dialer, %w", err)
 			}
-			t1 := &http.Transport{
-				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) { // overwrite server addr
-					c, err := tcpDialer(ctx)
-					c = wrapConn(c, opt.EventObserver)
-					return c, err
-				},
-				TLSClientConfig:     opt.TLSConfig,
-				TLSHandshakeTimeout: tlsHandshakeTimeout,
-				IdleConnTimeout:     idleConnTimeout,
-
-				// Following opts are for http/1 only.
-				// MaxConnsPerHost:     2,
-				// MaxIdleConnsPerHost: 2,
+			newHTTPTransport := func(bounded bool) (*http.Transport, error) {
+				t1 := &http.Transport{
+					DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+						c, err := tcpDialer(ctx)
+						c = wrapConn(c, opt.EventObserver)
+						return c, err
+					},
+					TLSClientConfig:     opt.TLSConfig,
+					TLSHandshakeTimeout: tlsHandshakeTimeout,
+					IdleConnTimeout:     idleConnTimeout,
+				}
+				if bounded {
+					// Keep ordinary and learning connection pools separate,
+					// cap learning connections and explicitly bind the entire
+					// TCP/TLS dial to its original request's deadline.
+					t1.TLSClientConfig = opt.TLSConfig.Clone()
+					if t1.TLSClientConfig == nil {
+						t1.TLSClientConfig = new(tls.Config)
+					}
+					t1.MaxConnsPerHost = pipelineConcurrentLimit
+					t1.DialTLSContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+						ctx, finish, err := doh.BeginBoundedDial(ctx)
+						if err != nil {
+							return nil, err
+						}
+						defer finish()
+						c, err := tcpDialer(ctx)
+						if err != nil {
+							return nil, err
+						}
+						c = wrapConn(c, opt.EventObserver)
+						cfg := t1.TLSClientConfig.Clone()
+						if cfg.ServerName == "" {
+							cfg.ServerName = tryRemovePort(addr)
+						}
+						tc := tls.Client(c, cfg)
+						hsCtx, cancel := context.WithTimeout(ctx, tlsHandshakeTimeout)
+						defer cancel()
+						if err := tc.HandshakeContext(hsCtx); err != nil {
+							_ = tc.Close()
+							return nil, err
+						}
+						return tc, nil
+					}
+				}
+				t2, err := http2.ConfigureTransports(t1)
+				if err != nil {
+					return nil, fmt.Errorf("failed to upgrade http2 support, %w", err)
+				}
+				t2.MaxHeaderListSize = 4 * 1024
+				t2.MaxReadFrameSize = 16 * 1024
+				t2.ReadIdleTimeout = time.Second * 30
+				t2.PingTimeout = time.Second * 5
+				return t1, nil
 			}
-
-			t2, err := http2.ConfigureTransports(t1)
+			// Build the strict transport first: HTTP/2 config mutates the
+			// TLS config of the ordinary transport.
+			boundedTransport, err = newHTTPTransport(true)
 			if err != nil {
-				return nil, fmt.Errorf("failed to upgrade http2 support, %w", err)
+				return nil, err
 			}
-			t2.MaxHeaderListSize = 4 * 1024
-			t2.MaxReadFrameSize = 16 * 1024
-			t2.ReadIdleTimeout = time.Second * 30
-			t2.PingTimeout = time.Second * 5
-			t = t1
+			t, err = newHTTPTransport(false)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		u, err := doh.NewUpstream(addrURL.String(), t, opt.Logger)
@@ -476,9 +546,16 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			return nil, fmt.Errorf("failed to create doh upstream, %w", err)
 		}
 
+		if boundedTransport != nil {
+			boundedRT = boundedTransport
+		}
+		if boundedRT != nil {
+			u.SetBoundedTransport(boundedRT)
+		}
 		return &dohWithClose{
-			u:      u,
-			closer: addonCloser,
+			u:                u,
+			closers:          addonClosers,
+			boundedTransport: boundedTransport,
 		}, nil
 	case "quic", "doq":
 		const defaultPort = 853
@@ -577,8 +654,9 @@ func (u *udpWithFallback) Close() error {
 }
 
 type dohWithClose struct {
-	u      *doh.Upstream
-	closer io.Closer // maybe nil
+	u                *doh.Upstream
+	closers          []io.Closer // HTTP/3 pools, transport, socket in close order
+	boundedTransport *http.Transport
 }
 
 func (u *dohWithClose) ExchangeContext(ctx context.Context, m []byte) (*[]byte, error) {
@@ -586,10 +664,14 @@ func (u *dohWithClose) ExchangeContext(ctx context.Context, m []byte) (*[]byte, 
 }
 
 func (u *dohWithClose) Close() error {
-	if u.closer != nil {
-		return u.closer.Close()
+	if u.boundedTransport != nil {
+		u.boundedTransport.CloseIdleConnections()
 	}
-	return nil
+	var err error
+	for _, c := range u.closers {
+		err = errors.Join(err, c.Close())
+	}
+	return err
 }
 
 func newDefaultClientQuicConfig() *quic.Config {

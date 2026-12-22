@@ -22,6 +22,7 @@ package dual_selector
 import (
 	"context"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/cache"
@@ -102,6 +103,16 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next s
 	qCtxPreferred := qCtx.Copy()
 	qCtxPreferred.Q().Question[0].Qtype = s.prefer
 
+	bounded := query_context.IsBoundedWork(ctx)
+	var wg sync.WaitGroup
+	branchParent := context.Background()
+	if bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		branchParent = ctx
+		defer func() { cancel(); wg.Wait() }()
+		wg.Add(2)
+	}
 	ddl, cacheOk := ctx.Deadline()
 	if !cacheOk {
 		ddl = time.Now().Add(defaultSubRoutineTimeout)
@@ -110,16 +121,21 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next s
 	shouldBlock := make(chan struct{})
 	shouldPass := make(chan struct{})
 	go func() {
+		if bounded {
+			defer wg.Done()
+		}
 		qCtx := qCtxPreferred
-		ctx, cancel := context.WithDeadline(context.Background(), ddl)
+		ctx, cancel := context.WithDeadline(branchParent, ddl)
 		defer cancel()
 		err := next.ExecNext(ctx, qCtx)
 		if err != nil {
-			s.L().Warn("reference query routine err", qCtx.InfoField(), zap.Error(err))
+			if !bounded {
+				s.L().Warn("reference query routine err", qCtx.InfoField(), zap.Error(err))
+			}
 			close(shouldPass)
 			return
 		}
-		if r := qCtx.R(); r != nil && msgAnsHasRR(r, s.prefer) {
+		if r := qCtx.R(); r != nil && msgAnsHasRR(r, s.prefer) && (!bounded || ctx.Err() == nil) {
 			// Target domain has preferred type.
 			s.preferTypOkCache.Store(qName, true, time.Now().Add(cacheTlt))
 			close(shouldBlock)
@@ -132,8 +148,11 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next s
 	doneChan := make(chan error, 1)
 	qCtxOrg := qCtx.Copy()
 	go func() {
+		if bounded {
+			defer wg.Done()
+		}
 		qCtx := qCtxOrg
-		ctx, cancel := context.WithDeadline(context.Background(), ddl)
+		ctx, cancel := context.WithDeadline(branchParent, ddl)
 		defer cancel()
 		doneChan <- next.ExecNext(ctx, qCtx)
 	}()
@@ -142,6 +161,9 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next s
 	case <-ctx.Done():
 		return context.Cause(ctx)
 	case <-shouldBlock: // Domain has preferred type. Block this type now.
+		if bounded && ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		r := dnsutils.GenEmptyReply(q, dns.RcodeSuccess)
 		qCtx.SetResponse(r)
 		return nil
@@ -152,19 +174,53 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next s
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-shouldBlock:
+			if bounded && ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
 			r := dnsutils.GenEmptyReply(q, dns.RcodeSuccess)
 			qCtx.SetResponse(r)
 			return nil
 		case <-shouldPass:
-			*qCtx = *qCtxOrg // replace qCtx
+			if bounded && ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			if bounded {
+				copySelectedResponse(qCtx, qCtxOrg)
+			} else {
+				*qCtx = *qCtxOrg
+			}
 			return err
 		case <-waitTimeoutTimer.C:
 			// We have been waiting the reference query for too long.
 			// Something may go wrong. We accept the original reply.
-			*qCtx = *qCtxOrg
+			if bounded && ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			if bounded {
+				copySelectedResponse(qCtx, qCtxOrg)
+			} else {
+				*qCtx = *qCtxOrg
+			}
 			return err
 		}
 	}
+}
+
+// copySelectedResponse adopts the response and the two separate OPT records
+// from the selected original query. None of its query mutations are needed
+// by the bounded learner after the selector finishes.
+func copySelectedResponse(dst, src *query_context.Context) {
+	r := src.R()
+	if r != nil {
+		r = r.Copy()
+		if opt := src.UpstreamOpt(); opt != nil {
+			r.Extra = append(r.Extra, dns.Copy(opt))
+		}
+	}
+	if opt := dst.RespOpt(); opt != nil && src.RespOpt() != nil {
+		*opt = *dns.Copy(src.RespOpt()).(*dns.OPT)
+	}
+	dst.SetResponse(r)
 }
 
 func (s *Selector) Close() error {

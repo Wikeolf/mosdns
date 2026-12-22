@@ -28,6 +28,7 @@ import (
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
+	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"go.uber.org/zap"
 )
 
@@ -86,6 +87,9 @@ func NewReuseConnTransport(opt ReuseConnOpts) *ReuseConnTransport {
 }
 
 func (t *ReuseConnTransport) ExchangeContext(ctx context.Context, m []byte) (*[]byte, error) {
+	if query_context.IsBoundedWork(ctx) {
+		return t.exchangeBounded(ctx, m)
+	}
 	const maxRetry = 2
 
 	retry := 0
@@ -118,6 +122,81 @@ func (t *ReuseConnTransport) ExchangeContext(ctx context.Context, m []byte) (*[]
 		}
 		return resp, nil
 	}
+}
+
+// exchangeBounded is only used by a caller that owns a background work
+// budget. The ordinary reuse path detaches dials and leaves canceled exchanges
+// in the pool until the reader receives a response or times out. Repeated early
+// winner cancellation could create arbitrarily many outstanding connections.
+// A private, synchronous connection makes cancellation and resource ownership
+// unambiguous, without closing a pooled connection already borrowed by another
+// caller. Normal requests keep the existing reuse path.
+func (t *ReuseConnTransport) exchangeBounded(ctx context.Context, m []byte) (*[]byte, error) {
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	if t.ctx.Err() != nil {
+		return nil, context.Cause(t.ctx)
+	}
+	callCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopTransport := context.AfterFunc(t.ctx, cancel)
+	defer stopTransport()
+	dialCtx, cancelDial := context.WithTimeout(callCtx, t.dialTimeout)
+	conn, err := t.dialFunc(dialCtx)
+	cancelDial()
+	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, err
+	}
+	if conn == nil {
+		return nil, errors.New("dial returned no connection")
+	}
+	defer conn.Close()
+	if callCtx.Err() != nil {
+		return nil, context.Cause(callCtx)
+	}
+
+	// Interrupt both reading and writing immediately on cancellation, and join
+	// the callback before returning the caller's background concurrency slot.
+	closed := make(chan struct{})
+	stopClose := context.AfterFunc(callCtx, func() {
+		defer close(closed)
+		_ = conn.Close()
+	})
+	defer func() {
+		if !stopClose() {
+			<-closed
+		}
+	}()
+	deadline := time.Now().Add(reuseConnQueryTimeout)
+	if d, ok := callCtx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	payload, err := copyMsgWithLenHdr(m)
+	if err != nil {
+		return nil, err
+	}
+	defer pool.ReleaseBuf(payload)
+	if _, err := conn.Write(*payload); err != nil {
+		if callCtx.Err() != nil {
+			return nil, context.Cause(callCtx)
+		}
+		return nil, err
+	}
+	r, err := dnsutils.ReadRawMsgFromTCP(conn)
+	if callCtx.Err() != nil {
+		if r != nil {
+			pool.ReleaseBuf(r)
+		}
+		return nil, context.Cause(callCtx)
+	}
+	return r, err
 }
 
 // getNewConn dial a *reusableConn.

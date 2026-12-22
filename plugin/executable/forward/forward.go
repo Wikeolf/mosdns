@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/coremain"
@@ -260,30 +261,53 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 
 	resChan := make(chan res)
 	done := make(chan struct{})
-	defer close(done)
+	bounded := query_context.IsBoundedWork(ctx)
+	var workerCtx context.Context = context.Background()
+	var workers sync.WaitGroup
+	if bounded {
+		var cancel context.CancelFunc
+		workerCtx, cancel = context.WithCancel(ctx)
+		defer func() {
+			close(done)
+			cancel()
+			workers.Wait()
+		}()
+	} else {
+		defer close(done)
+	}
 
 	r := rand.IntN(len(us))
 	for i := 0; i < concurrent; i++ {
 		u := us[(r+i)%len(us)]
 		qc := copyPayload(queryPayload)
+		if bounded {
+			workers.Add(1)
+		}
 		go func(uqid uint32, question dns.Question) {
+			if bounded {
+				defer workers.Done()
+			}
 			defer pool.ReleaseBuf(qc)
 			// Give each upstream a fixed timeout to finish the query.
-			upstreamCtx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+			upstreamCtx, cancel := context.WithTimeout(workerCtx, queryTimeout)
 			defer cancel()
 
 			var r *dns.Msg
 			respPayload, err := u.ExchangeContext(upstreamCtx, *qc)
 			if err != nil {
-				f.logger.Warn(
-					"upstream error",
-					zap.Uint32("uqid", uqid),
-					zap.String("qname", question.Name),
-					zap.Uint16("qclass", question.Qclass),
-					zap.Uint16("qtype", question.Qtype),
-					zap.String("upstream", u.name()),
-					zap.Error(err),
-				)
+				// Speculative learning is best effort. Its canceled or failed
+				// requests must not amplify warning logs on embedded routers.
+				if !bounded {
+					f.logger.Warn(
+						"upstream error",
+						zap.Uint32("uqid", uqid),
+						zap.String("qname", question.Name),
+						zap.Uint16("qclass", question.Qclass),
+						zap.Uint16("qtype", question.Qtype),
+						zap.String("upstream", u.name()),
+						zap.Error(err),
+					)
+				}
 			} else {
 				r = new(dns.Msg)
 				err = r.Unpack(*respPayload)

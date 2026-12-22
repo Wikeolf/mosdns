@@ -194,6 +194,15 @@ func (ctx *Context) CopyTo(d *Context) *Context {
 	return d
 }
 
+// HasPrivateState reports whether the context contains plugin-specific
+// values or marks. Callers must not use it concurrently with other Context
+// methods. A true result means detached background work should not assume
+// that a plain DNS message represents the entire query context; StoreValue
+// values may also share mutable references with the original context.
+func (ctx *Context) HasPrivateState() bool {
+	return len(ctx.kv) > 0 || len(ctx.marks) > 0
+}
+
 // StoreValue stores any v in to this Context
 // k MUST from RegKey.
 func (ctx *Context) StoreValue(k uint32, v any) {

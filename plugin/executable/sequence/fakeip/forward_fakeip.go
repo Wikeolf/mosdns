@@ -23,13 +23,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"sync"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/coremain"
-	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/domain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/netlist"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider"
@@ -42,7 +40,10 @@ import (
 const PluginType = "forward_fakeip"
 
 const (
-	defaultParallelTimeout = time.Second * 5
+	defaultMaxEntries          = 4096
+	defaultMaxConcurrentLearns = 4
+	defaultLearnTimeout        = 5           // seconds
+	defaultMaxLearnTTL         = 6 * 60 * 60 // seconds
 )
 
 func init() {
@@ -50,21 +51,36 @@ func init() {
 }
 
 type Args struct {
-	FakeResolver    string `yaml:"fake_resolver"`     // FakeIP resolver
-	RealResolver    string `yaml:"real_resolver"`     // RealIP resolver
-	DomainSet       string `yaml:"domain_set"`        // 已知域名集合，如果域名在此集合中，将直接使用RealIP解析
-	FakeIPDomainSet string `yaml:"fakeip_domain_set"` // FakeIP域名集合，如果域名在此集合中，将直接使用FakeIP解析
-	IPMatcher       string `yaml:"ip_matcher"`        // IP匹配器，用于检查RealIP是否在特定IP集合中
+	FakeResolver        string `yaml:"fake_resolver"`     // FakeIP resolver
+	RealResolver        string `yaml:"real_resolver"`     // RealIP resolver
+	DomainSet           string `yaml:"domain_set"`        // 已知域名集合，如果域名在此集合中，将直接使用RealIP解析
+	FakeIPDomainSet     string `yaml:"fakeip_domain_set"` // FakeIP域名集合，如果域名在此集合中，将直接使用FakeIP解析
+	IPMatcher           string `yaml:"ip_matcher"`        // IP匹配器，用于检查RealIP是否在特定IP集合中
+	MaxEntries          int    `yaml:"max_entries"`
+	MaxConcurrentLearns int    `yaml:"max_concurrent_learns"`
+	LearnTimeout        int    `yaml:"learn_timeout"` // seconds
+	MaxLearnTTL         int    `yaml:"max_learn_ttl"` // seconds
 }
 
 type forwardFakeIP struct {
-	logger          *zap.Logger
-	fakeResolver    sequence.Executable
-	realResolver    sequence.Executable
-	domainSet       data_provider.WriteableDomainMatcherProvider
-	fakeIPDomainSet data_provider.WriteableDomainMatcherProvider
-	ipMatcher       netlist.Matcher
-	lock            sync.Mutex
+	logger              *zap.Logger
+	fakeResolver        sequence.Executable
+	realResolver        sequence.Executable
+	domainSet           data_provider.DomainMatcherProvider
+	fakeIPDomainSet     data_provider.DomainMatcherProvider
+	ipMatcher           netlist.Matcher
+	cache               *classificationCache
+	maxConcurrentLearns int
+	learnTimeout        time.Duration
+	maxLearnTTL         time.Duration
+
+	// Protect admission, shutdown and publication of in-flight work.
+	mu       sync.Mutex
+	flights  map[string]*learnFlight
+	closed   bool
+	learnCtx context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
 
 	// Metrics
 	queryTotal                   prometheus.Counter
@@ -78,6 +94,20 @@ type forwardFakeIP struct {
 	fakeipDomainLearnFailedTotal prometheus.Counter
 	domainSetSize                prometheus.GaugeFunc
 	fakeIPDomainSetSize          prometheus.GaugeFunc
+	cacheHitTotal                prometheus.Counter
+	learnDroppedTotal            prometheus.Counter
+	learnSkippedTotal            prometheus.Counter
+	learnCoalescedTotal          prometheus.Counter
+	learnInflight                prometheus.GaugeFunc
+	cacheEvictionTotal           prometheus.CounterFunc
+}
+
+// learnFlight publishes an immutable response to waiters before closing done.
+type learnFlight struct {
+	done    chan struct{}
+	ctx     context.Context
+	resp    *dns.Msg
+	respOpt *dns.OPT
 }
 
 func Init(bp *coremain.BP, args any) (any, error) {
@@ -87,6 +117,23 @@ func Init(bp *coremain.BP, args any) (any, error) {
 func newForwardFakeIPPlugin(bp *coremain.BP, args *Args) (*forwardFakeIP, error) {
 	if len(args.FakeResolver) == 0 || len(args.RealResolver) == 0 {
 		return nil, errors.New("args missing fake_resolver or real_resolver")
+	}
+
+	maxEntries, err := positiveOrDefault(args.MaxEntries, defaultMaxEntries)
+	if err != nil {
+		return nil, fmt.Errorf("max_entries: %w", err)
+	}
+	maxLearns, err := positiveOrDefault(args.MaxConcurrentLearns, defaultMaxConcurrentLearns)
+	if err != nil {
+		return nil, fmt.Errorf("max_concurrent_learns: %w", err)
+	}
+	learnTimeout, err := durationSeconds(args.LearnTimeout, defaultLearnTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("learn_timeout: %w", err)
+	}
+	maxLearnTTL, err := durationSeconds(args.MaxLearnTTL, defaultMaxLearnTTL)
+	if err != nil {
+		return nil, fmt.Errorf("max_learn_ttl: %w", err)
 	}
 
 	// 获取FakeIP解析器
@@ -101,11 +148,11 @@ func newForwardFakeIPPlugin(bp *coremain.BP, args *Args) (*forwardFakeIP, error)
 		return nil, fmt.Errorf("can not find real resolver executable %s", args.RealResolver)
 	}
 
-	var ds data_provider.WriteableDomainMatcherProvider
+	var ds data_provider.DomainMatcherProvider
 	if len(args.DomainSet) > 0 {
-		provider, _ := bp.M().GetPlugin(args.DomainSet).(data_provider.WriteableDomainMatcherProvider)
+		provider, _ := bp.M().GetPlugin(args.DomainSet).(data_provider.DomainMatcherProvider)
 		if provider == nil {
-			return nil, fmt.Errorf("%s is not a WriteableDomainMatcherProvider", args.DomainSet)
+			return nil, fmt.Errorf("%s is not a DomainMatcherProvider", args.DomainSet)
 		}
 		ds = provider
 	} else {
@@ -113,11 +160,11 @@ func newForwardFakeIPPlugin(bp *coremain.BP, args *Args) (*forwardFakeIP, error)
 	}
 
 	// 获取FakeIPDomainSet
-	var fakeIPDS data_provider.WriteableDomainMatcherProvider
+	var fakeIPDS data_provider.DomainMatcherProvider
 	if len(args.FakeIPDomainSet) > 0 {
-		provider, _ := bp.M().GetPlugin(args.FakeIPDomainSet).(data_provider.WriteableDomainMatcherProvider)
+		provider, _ := bp.M().GetPlugin(args.FakeIPDomainSet).(data_provider.DomainMatcherProvider)
 		if provider == nil {
-			return nil, fmt.Errorf("%s is not a WriteableDomainMatcherProvider", args.FakeIPDomainSet)
+			return nil, fmt.Errorf("%s is not a DomainMatcherProvider", args.FakeIPDomainSet)
 		}
 		fakeIPDS = provider
 	} else {
@@ -139,12 +186,17 @@ func newForwardFakeIPPlugin(bp *coremain.BP, args *Args) (*forwardFakeIP, error)
 	lb := map[string]string{"tag": bp.Tag()}
 
 	s := &forwardFakeIP{
-		logger:          bp.L(),
-		fakeResolver:    fr,
-		realResolver:    rr,
-		domainSet:       ds,
-		fakeIPDomainSet: fakeIPDS,
-		ipMatcher:       ipm,
+		logger:              bp.L(),
+		fakeResolver:        fr,
+		realResolver:        rr,
+		domainSet:           ds,
+		fakeIPDomainSet:     fakeIPDS,
+		ipMatcher:           ipm,
+		cache:               newClassificationCache(maxEntries, time.Now),
+		maxConcurrentLearns: maxLearns,
+		learnTimeout:        learnTimeout,
+		maxLearnTTL:         maxLearnTTL,
+		flights:             make(map[string]*learnFlight),
 
 		// 初始化指标
 		queryTotal: prometheus.NewCounter(prometheus.CounterOpts{
@@ -154,75 +206,72 @@ func newForwardFakeIPPlugin(bp *coremain.BP, args *Args) (*forwardFakeIP, error)
 		}),
 		directRealResolveTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "direct_real_resolve_total",
-			Help:        "The total number of queries resolved directly by realResolver (domain is in domain_set)",
+			Help:        "The total number of queries resolved directly by realResolver (static match or learned real classification, or bypass)",
 			ConstLabels: lb,
 		}),
 		directFakeResolveTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "direct_fake_resolve_total",
-			Help:        "The total number of queries resolved directly by fakeResolver (domain is in fakeip_domain_set)",
+			Help:        "The total number of queries resolved directly by fakeResolver (static match, learned fake classification, or uncacheable ordinary query)",
 			ConstLabels: lb,
 		}),
 		dualResolveTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "dual_resolve_total",
-			Help:        "The total number of queries needed to be resolved by both resolvers",
+			Help:        "The total number of unknown eligible queries resolved initially via fake resolver",
 			ConstLabels: lb,
 		}),
 		realResolverMatchedTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "real_resolver_matched_total",
-			Help:        "The total number of times that realResolver's IP matched ip_matcher",
+			Help:        "The total number of learned responses whose matching addresses all matched ip_matcher",
 			ConstLabels: lb,
 		}),
 		domainLearnTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "domain_learn_total",
-			Help:        "The total number of domains successfully learned and added to domain_set",
+			Help:        "The total number of domains learned as real and cached",
 			ConstLabels: lb,
 		}),
 		domainLearnFailedTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "domain_learn_failed_total",
-			Help:        "The total number of times failing to add domain to domain_set",
+			Help:        "The total number of times learning attempts without a usable classification (legacy real failure counter)",
 			ConstLabels: lb,
 		}),
 		fakeipDomainLearnTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "fakeip_domain_learn_total",
-			Help:        "The total number of domains successfully learned and added to fakeip_domain_set",
+			Help:        "The total number of domains learned as fake and cached",
 			ConstLabels: lb,
 		}),
 		fakeipDomainLearnFailedTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "fakeip_domain_learn_failed_total",
-			Help:        "The total number of times failing to add domain to fakeip_domain_set",
+			Help:        "The total number of times fake cache insertion failures (legacy; bounded cache insertions cannot fail)",
 			ConstLabels: lb,
 		}),
 	}
 
-	// 单独初始化domainSetSize，这样可以在闭包中捕获ds变量
+	// Preserve the old metric names, now reporting live learned cache entries;
+	// static providers remain read-only and are not counted.
 	s.domainSetSize = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-		Name:        "domain_set_size",
-		Help:        "The current number of domains in domain_set",
-		ConstLabels: lb,
-	}, func() float64 {
-		if ds == nil {
-			return 0
-		}
-		return float64(ds.Len())
-	})
-
-	// 初始化fakeIPDomainSetSize
+		Name: "domain_set_size", Help: "Live learned real classification entries (not static domain_set)", ConstLabels: lb,
+	}, func() float64 { real, _ := s.cache.counts(); return float64(real) })
 	s.fakeIPDomainSetSize = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-		Name:        "fakeip_domain_set_size",
-		Help:        "The current number of domains in fakeip_domain_set",
-		ConstLabels: lb,
-	}, func() float64 {
-		if fakeIPDS == nil {
-			return 0
-		}
-		return float64(fakeIPDS.Len())
-	})
+		Name: "fakeip_domain_set_size", Help: "Live learned fake classification entries (not static fakeip_domain_set)", ConstLabels: lb,
+	}, func() float64 { _, fake := s.cache.counts(); return float64(fake) })
+	counter := func(name, help string) prometheus.Counter {
+		return prometheus.NewCounter(prometheus.CounterOpts{Name: name, Help: help, ConstLabels: lb})
+	}
+	s.cacheHitTotal = counter("cache_hit_total", "Learned classification cache hits")
+	s.learnDroppedTotal = counter("learn_dropped_total", "Learning skipped due to concurrency limit or shutdown")
+	s.learnSkippedTotal = counter("learn_skipped_total", "Learning skipped for non-reusable queries or responses")
+	s.learnCoalescedTotal = counter("learn_coalesced_total", "Queries sharing an existing background learning operation")
+	s.learnInflight = prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "learn_inflight", Help: "Current background learning operations", ConstLabels: lb},
+		func() float64 { s.mu.Lock(); defer s.mu.Unlock(); return float64(len(s.flights)) })
+	s.cacheEvictionTotal = prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "cache_eviction_total", Help: "Learned classifications evicted by capacity", ConstLabels: lb},
+		func() float64 { return float64(s.cache.evictionCount()) })
 
 	// 注册指标
 	if err := s.RegMetricsTo(prometheus.WrapRegistererWithPrefix(PluginType+"_", bp.M().GetMetricsReg())); err != nil {
 		return nil, fmt.Errorf("failed to register metrics: %w", err)
 	}
 
+	s.learnCtx, s.cancel = context.WithCancel(context.Background())
 	return s, nil
 }
 
@@ -269,165 +318,418 @@ func (f *forwardFakeIP) execDirectResolver(ctx context.Context, qCtx *query_cont
 	return resolver.Exec(ctx, qCtx)
 }
 
-// checkIPAndLearnDomain 检查RealIP并根据结果学习域名
-func (f *forwardFakeIP) checkIPAndLearnDomain(r *dns.Msg) bool {
-	// 检查RealIP是否在指定的IP集合中
-	if f.ipMatcher == nil {
-		return false
+// positiveOrDefault keeps existing configurations compatible. Zero means default.
+func positiveOrDefault(n, def int) (int, error) {
+	if n < 0 {
+		return 0, errors.New("must not be negative")
 	}
+	if n == 0 {
+		return def, nil
+	}
+	return n, nil
+}
 
-	matched := false
+func durationSeconds(n, def int) (time.Duration, error) {
+	n, err := positiveOrDefault(n, def)
+	if err != nil {
+		return 0, err
+	}
+	if uint64(n) > uint64((1<<63-1)/time.Second) {
+		return 0, errors.New("seconds overflow time.Duration")
+	}
+	return time.Duration(n) * time.Second, nil
+}
+
+func isPlainOPT(opt *dns.OPT) bool {
+	return opt == nil || (len(opt.Option) == 0 && opt.Hdr.Ttl == 0)
+}
+
+// needsRealOnUnknown guards non-standard and DNSSEC queries. It is separate
+// from learning eligibility: an ordinary query can still be sent to FakeIP
+// without participating in shared background work or the learned cache.
+func needsRealOnUnknown(qCtx *query_context.Context) bool {
+	q := qCtx.Q()
+	if q.Truncated || q.CheckingDisabled || q.AuthenticatedData || q.Authoritative ||
+		q.RecursionAvailable || q.Zero || q.Rcode != dns.RcodeSuccess || len(q.Answer) != 0 || len(q.Ns) != 0 {
+		return true
+	}
+	if _, ok := dns.IsDomainName(q.Question[0].Name); !ok {
+		return true
+	}
+	if opt := qCtx.ClientOpt(); opt != nil && (opt.Do() || opt.Version() != 0) {
+		return true
+	}
+	if len(q.Extra) > 1 {
+		return true
+	}
+	for _, rr := range q.Extra {
+		opt, ok := rr.(*dns.OPT)
+		// Signed/extended query types cannot safely be synthesized.
+		if !ok || opt.Do() || opt.Version() != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// learningKey excludes messages whose answers may depend on query attributes
+// we cannot safely reuse. Client and ingress scope keep classifications and
+// coalesced fallback responses isolated when one plugin serves several clients.
+func learningKey(qCtx *query_context.Context) (string, bool) {
+	q := qCtx.Q()
+	if qCtx.HasPrivateState() || q == nil || len(q.Question) != 1 || q.Response || q.Opcode != dns.OpcodeQuery ||
+		q.Truncated || q.CheckingDisabled || q.AuthenticatedData || q.Authoritative || q.RecursionAvailable || q.Zero ||
+		q.Rcode != dns.RcodeSuccess || len(q.Answer) != 0 || len(q.Ns) != 0 ||
+		!isPlainOPT(qCtx.ClientOpt()) || !isPlainOPT(qCtx.RespOpt()) || qCtx.R() != nil {
+		return "", false
+	}
+	question := q.Question[0]
+	if question.Qclass != dns.ClassINET || (question.Qtype != dns.TypeA && question.Qtype != dns.TypeAAAA) {
+		return "", false
+	}
+	if _, ok := dns.IsDomainName(question.Name); !ok {
+		return "", false
+	}
+	var udpSize uint16
+	if len(q.Extra) > 1 {
+		return "", false
+	}
+	for _, rr := range q.Extra {
+		opt, ok := rr.(*dns.OPT)
+		if !ok || !isPlainOPT(opt) {
+			return "", false
+		}
+		udpSize = opt.UDPSize()
+	}
+	var clientUDPSize, respUDPSize uint16
+	if opt := qCtx.RespOpt(); opt != nil {
+		respUDPSize = opt.UDPSize()
+	}
+	clientEDNS := qCtx.ClientOpt() != nil
+	if clientEDNS {
+		clientUDPSize = qCtx.ClientOpt().UDPSize()
+	}
+	meta := qCtx.ServerMeta
+	if len(meta.ServerName) > 253 || len(meta.UrlPath) > 1024 {
+		return "", false
+	}
+	return fmt.Sprintf("%q/%d/%d/%t/%d/%t/%d/%d/%q/%t/%q/%q",
+		dns.CanonicalName(question.Name), question.Qtype, question.Qclass,
+		q.RecursionDesired, udpSize, clientEDNS, clientUDPSize, respUDPSize, meta.ClientAddr.String(), meta.FromUDP,
+		meta.ServerName, meta.UrlPath), true
+}
+
+// responseMatches validates the question before using a result for fallback or
+// classification. DNS IDs are rewritten for each waiter's own query.
+func responseMatches(r *dns.Msg, question dns.Question) bool {
+	return r != nil && r.Response && r.Opcode == dns.OpcodeQuery && !r.Truncated &&
+		len(r.Question) == 1 && r.Question[0].Qclass == question.Qclass &&
+		r.Question[0].Qtype == question.Qtype &&
+		dns.CanonicalName(r.Question[0].Name) == dns.CanonicalName(question.Name)
+}
+
+// classify learns only NOERROR responses with valid, reachable address records
+// of the requested family. Every such address must match to classify as real.
+// A CNAME chain contributes its minimum TTL as well as the final address set.
+// Ambiguous, looping or DNAME answers are conservatively not learned.
+func (f *forwardFakeIP) classify(r *dns.Msg, question dns.Question) (real bool, ttl time.Duration, ok bool) {
+	if f.ipMatcher == nil || !responseMatches(r, question) || r.Rcode != dns.RcodeSuccess {
+		return false, 0, false
+	}
+	type alias struct {
+		target string
+		ttl    uint32
+	}
+	aliases := make(map[string]alias)
 	for _, rr := range r.Answer {
-		var ip net.IP
-		switch rr := rr.(type) {
+		if rr == nil || rr.Header().Class != question.Qclass {
+			return false, 0, false
+		}
+		switch v := rr.(type) {
+		case *dns.DNAME:
+			return false, 0, false
+		case *dns.CNAME:
+			name := dns.CanonicalName(v.Hdr.Name)
+			target := dns.CanonicalName(v.Target)
+			if _, valid := dns.IsDomainName(v.Target); !valid {
+				return false, 0, false
+			}
+			if previous, exists := aliases[name]; exists {
+				if previous.target != target {
+					return false, 0, false
+				}
+				if previous.ttl < v.Hdr.Ttl {
+					aliases[name] = previous
+					continue
+				}
+			}
+			aliases[name] = alias{target, v.Hdr.Ttl}
+		}
+	}
+	name := dns.CanonicalName(question.Name)
+	minTTL := uint32(^uint32(0))
+	seen := make(map[string]bool)
+	for {
+		a, exists := aliases[name]
+		if !exists {
+			break
+		}
+		if seen[name] {
+			return false, 0, false
+		}
+		seen[name] = true
+		if a.ttl < minTTL {
+			minTTL = a.ttl
+		}
+		name = a.target
+	}
+	found, allMatch := false, true
+	for _, rr := range r.Answer {
+		// A CNAME owner cannot simultaneously own address data, even of
+		// the other family. Reject such contradictory answers entirely.
+		switch rr.(type) {
+		case *dns.A, *dns.AAAA:
+			if _, conflict := aliases[dns.CanonicalName(rr.Header().Name)]; conflict {
+				return false, 0, false
+			}
+		}
+		var addr netip.Addr
+		var valid bool
+		switch v := rr.(type) {
 		case *dns.A:
-			ip = rr.A
+			if question.Qtype != dns.TypeA {
+				continue
+			}
+			addr, valid = netip.AddrFromSlice(v.A)
+			if !valid || !addr.Unmap().Is4() {
+				return false, 0, false
+			}
+			addr = addr.Unmap()
 		case *dns.AAAA:
-			ip = rr.AAAA
+			if question.Qtype != dns.TypeAAAA {
+				continue
+			}
+			addr, valid = netip.AddrFromSlice(v.AAAA)
+			if !valid || !addr.Is6() {
+				return false, 0, false
+			}
 		default:
 			continue
 		}
-
-		addr, ok := netip.AddrFromSlice(ip)
-		if ok && f.ipMatcher.Match(addr) {
-			matched = true
-			f.realResolverMatchedTotal.Inc()
-			break
+		// Unrelated address records are not evidence for this query.
+		if dns.CanonicalName(rr.Header().Name) != name {
+			continue
+		}
+		found = true
+		if rr.Header().Ttl < minTTL {
+			minTTL = rr.Header().Ttl
+		}
+		if !f.ipMatcher.Match(addr) {
+			allMatch = false
 		}
 	}
-
-	// 返回是否匹配，外部根据结果决定加入哪个域名集
-	return matched
+	if !found || minTTL == 0 {
+		return false, 0, false
+	}
+	ttl = time.Duration(minTTL) * time.Second
+	if ttl > f.maxLearnTTL {
+		ttl = f.maxLearnTTL
+	}
+	return allMatch, ttl, ttl > 0
 }
 
 func (f *forwardFakeIP) doForward(ctx context.Context, qCtx *query_context.Context) error {
-	// 统计查询总数
 	f.queryTotal.Inc()
-
-	// 放行A/AAAA以外的请求
-	question := qCtx.Q().Question[0]
-	if question.Qtype != dns.TypeA && question.Qtype != dns.TypeAAAA {
-		f.directRealResolveTotal.Inc()
-		return f.realResolver.Exec(ctx, qCtx)
+	if qCtx == nil || qCtx.Q() == nil || len(qCtx.Q().Question) == 0 {
+		return errors.New("forward_fakeip: missing question")
+	}
+	q := qCtx.Q()
+	question := q.Question[0]
+	queryID := q.Id
+	if len(q.Question) != 1 || q.Response || q.Opcode != dns.OpcodeQuery || question.Qclass != dns.ClassINET ||
+		(question.Qtype != dns.TypeA && question.Qtype != dns.TypeAAAA) {
+		return f.execDirectResolver(ctx, qCtx, "real")
+	}
+	// Explicit static policy takes precedence over learned data.
+	if rt := f.getDomainType(question.Name); rt != "dual" {
+		return f.execDirectResolver(ctx, qCtx, rt)
+	}
+	key, reusable := learningKey(qCtx)
+	if !reusable {
+		f.learnSkippedTotal.Inc()
+		if needsRealOnUnknown(qCtx) {
+			return f.execDirectResolver(ctx, qCtx, "real")
+		}
+		// Ordinary unknown A/AAAA requests still take the FakeIP path, even
+		// if their ECS/private state or other metadata prevent safe learning.
+		return f.execDirectResolver(ctx, qCtx, "fake")
 	}
 
-	// 获取查询的域名
-	if len(qCtx.Q().Question) == 0 {
-		f.logger.Debug("query has no question")
-		return nil
+	// Serialize admission with flight completion. The cache lookup and flight
+	// creation must be atomic with respect to published classifications.
+	f.mu.Lock()
+	if real, ok := f.cache.get(key); ok {
+		f.mu.Unlock()
+		f.cacheHitTotal.Inc()
+		if real {
+			return f.execDirectResolver(ctx, qCtx, "real")
+		}
+		return f.execDirectResolver(ctx, qCtx, "fake")
 	}
-	domainName := qCtx.Q().Question[0].Name
-
-	// 确定域名应该使用的解析方法
-	resolverType := f.getDomainType(domainName)
-
-	// 如果域名在已知集合中，直接使用相应解析器
-	if resolverType == "real" || resolverType == "fake" {
-		return f.execDirectResolver(ctx, qCtx, resolverType)
-	}
-
-	// 执行双解析
 	f.dualResolveTotal.Inc()
-	qCtxR := qCtx.Copy() // 复制查询上下文用于RealIP解析
-	respChan := make(chan *dns.Msg, 1)
-	doneChan := make(chan struct{})
-	defer close(doneChan)
+	flight := f.flights[key]
+	switch {
+	case flight != nil:
+		f.learnCoalescedTotal.Inc()
+	case f.closed || len(f.flights) >= f.maxConcurrentLearns:
+		f.learnDroppedTotal.Inc()
+	default:
+		// Copy before the foreground resolver can mutate the message.
+		// Copy keeps read-only server and client metadata; remove stale response.
+		realQuery := qCtx.Copy()
+		realQuery.SetResponse(nil)
+		learnCtx, cancel := context.WithTimeout(query_context.WithBoundedWork(f.learnCtx), f.learnTimeout)
+		flight = &learnFlight{done: make(chan struct{}), ctx: learnCtx}
+		f.flights[key] = flight
+		f.wg.Add(1)
+		go f.learn(key, flight, cancel, realQuery, question)
+	}
+	f.mu.Unlock()
 
-	// 启动RealIP解析协程
-	go func() {
-		ctx, cancel := makeDdlCtx(ctx, defaultParallelTimeout)
-		defer cancel()
-
-		// 执行RealIP解析
-		if err := f.realResolver.Exec(ctx, qCtxR); err != nil {
-			f.logger.Debug("real resolver error", qCtxR.InfoField(), zap.Error(err))
-			return
-		}
-
-		r := qCtxR.R()
-		if r == nil {
-			return
-		}
-
-		// 检查IP并学习域名
-		matched := f.checkIPAndLearnDomain(r)
-
-		// 根据匹配结果决定添加到哪个域名集
-		if matched {
-			// IP匹配，添加到RealIP域名集
-			if err := f.addDomainTo(qCtx.Q(), f.domainSet, "domain_set"); err != nil {
-				f.domainLearnFailedTotal.Inc()
-			} else {
-				f.domainLearnTotal.Inc()
-			}
-		} else if f.fakeIPDomainSet != nil {
-			// IP不匹配，添加到FakeIP域名集
-			if err := f.addDomainTo(qCtx.Q(), f.fakeIPDomainSet, "fakeip_domain_set"); err != nil {
-				f.fakeipDomainLearnFailedTotal.Inc()
-			} else {
-				f.fakeipDomainLearnTotal.Inc()
-			}
-		}
-
-		// 发送响应
-		select {
-		case respChan <- r:
-		case <-doneChan:
-		}
-	}()
-
-	// 主线程执行FakeIP解析
-	if err := f.fakeResolver.Exec(ctx, qCtx); err != nil {
-		// FakeIP解析失败，尝试等待RealIP结果
-		select {
-		case r := <-respChan:
-			qCtx.SetResponse(r)
+	// The primary path never waits for real DNS.
+	err := f.fakeResolver.Exec(ctx, qCtx)
+	if err == nil {
+		r := qCtx.R()
+		if responseMatches(r, question) && (r.Rcode == dns.RcodeSuccess || r.Rcode == dns.RcodeNameError) {
 			return nil
-		case <-ctx.Done():
-			return context.Cause(ctx)
 		}
+		err = errors.New("forward_fakeip: fake resolver returned no usable response")
 	}
-
-	// FakeIP解析成功，直接返回结果
-	return nil
-}
-
-// addDomainTo 是一个通用函数，用于将域名添加到指定的域名集合中
-func (f *forwardFakeIP) addDomainTo(q *dns.Msg, domainSet data_provider.WriteableDomainMatcherProvider, setName string) error {
-	if domainSet == nil || len(q.Question) == 0 {
-		return nil
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-
-	// 获取第一个问题的域名
-	domainName := q.Question[0].Name
-
-	// 添加到指定的域名集合
-	f.lock.Lock()
-	defer f.lock.Unlock()
-
-	m := domain.NewDomainMixMatcher()
-	m.SetDefaultMatcher(domain.MatcherFull)
-	err := m.Add(domainName, struct{}{})
-	if err != nil {
-		f.logger.Error("failed to add domain to matcher", zap.String("domain", domainName), zap.Error(err))
+	if flight == nil {
 		return err
 	}
 
-	err = domainSet.Add([]string{domainName}, m)
-	if err != nil {
-		f.logger.Error("failed to add domain to "+setName, zap.String("domain", domainName), zap.Error(err))
-	} else {
-		f.logger.Info("added domain to "+setName, zap.String("domain", domainName))
+	// Bounded fallback joins existing work only, never starts unbounded real
+	// resolution when capacity is exhausted. Copy the published response
+	// separately for each consumer (DNS Msg ID / question vary by request).
+	select {
+	case <-flight.done:
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if flight.resp == nil {
+			return err
+		}
+		flight.applyResponse(qCtx, queryID, question)
+		return nil
+	case <-flight.ctx.Done():
+		// Completion and cancellation can race; prefer a completed result.
+		select {
+		case <-flight.done:
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if flight.resp != nil {
+				flight.applyResponse(qCtx, queryID, question)
+				return nil
+			}
+		default:
+		}
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return err
 }
 
-func makeDdlCtx(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	ddl, ok := ctx.Deadline()
-	if !ok {
-		ddl = time.Now().Add(timeout)
+// applyResponse restores the real branch's response and client OPT independently
+// for each waiter. Initial EDNS state is included in the coalescing key, and
+// the client's original DNS message ID and question case are always restored.
+func (flight *learnFlight) applyResponse(qCtx *query_context.Context, queryID uint16, question dns.Question) {
+	r := flight.resp.Copy()
+	r.Id = queryID
+	r.Question = []dns.Question{question}
+	qCtx.SetResponse(r)
+	if opt := qCtx.RespOpt(); opt != nil && flight.respOpt != nil {
+		*opt = *dns.Copy(flight.respOpt).(*dns.OPT)
 	}
-	return context.WithDeadline(context.Background(), ddl)
+}
+
+func (f *forwardFakeIP) learn(key string, flight *learnFlight, cancel context.CancelFunc,
+	qCtx *query_context.Context, question dns.Question) {
+	defer f.wg.Done()
+	defer cancel()
+	started := time.Now()
+	err := f.realResolver.Exec(flight.ctx, qCtx)
+	late := flight.ctx.Err() != nil
+	var resp *dns.Msg
+	var respOpt *dns.OPT
+	var real bool
+	var ttl time.Duration
+	var learned bool
+	// A bounded resolver may obtain a successful winner before its deadline,
+	// then spend the remaining time joining canceled sibling work. Trust its
+	// successful return for classification, but never serve a late fallback
+	// response or learn after the plugin's service lifetime was canceled.
+	if err == nil && f.learnCtx.Err() == nil {
+		r := qCtx.R()
+		if responseMatches(r, question) && (r.Rcode == dns.RcodeSuccess || r.Rcode == dns.RcodeNameError) {
+			if !late {
+				// Do not share mutable query context or response across goroutines.
+				resp = r.Copy()
+				if opt := qCtx.RespOpt(); opt != nil {
+					respOpt = dns.Copy(opt).(*dns.OPT)
+				}
+				if opt := qCtx.UpstreamOpt(); opt != nil {
+					resp.Extra = append(resp.Extra, dns.Copy(opt))
+				}
+			}
+			if isPlainOPT(qCtx.UpstreamOpt()) {
+				real, ttl, learned = f.classify(r, question)
+				if learned && late {
+					// The exact upstream receipt time is not available through
+					// arbitrary executable chains. Deduct the full elapsed time
+					// conservatively, including sibling cleanup, rather than
+					// extending an already-aged classification's lifetime.
+					ttl -= time.Since(started)
+					learned = ttl > 0
+				}
+			}
+		}
+	}
+	f.mu.Lock()
+	if learned && !f.closed {
+		f.cache.put(key, real, ttl)
+		if real {
+			f.realResolverMatchedTotal.Inc()
+			f.domainLearnTotal.Inc()
+		} else {
+			f.fakeipDomainLearnTotal.Inc()
+		}
+	} else {
+		f.domainLearnFailedTotal.Inc()
+		f.learnSkippedTotal.Inc()
+	}
+	if !f.closed {
+		flight.resp = resp
+		flight.respOpt = respOpt
+	}
+	delete(f.flights, key)
+	close(flight.done)
+	f.mu.Unlock()
+}
+
+// Close stops admission, cancels outstanding work and waits for workers before
+// the plugin is discarded. No WaitGroup.Add can race Wait after closed is set.
+func (f *forwardFakeIP) Close() error {
+	f.mu.Lock()
+	f.closed = true
+	f.cancel()
+	f.mu.Unlock()
+	f.wg.Wait()
+	return nil
 }
 
 func (f *forwardFakeIP) RegMetricsTo(r prometheus.Registerer) error {
@@ -443,6 +745,12 @@ func (f *forwardFakeIP) RegMetricsTo(r prometheus.Registerer) error {
 		f.fakeipDomainLearnFailedTotal,
 		f.domainSetSize,
 		f.fakeIPDomainSetSize,
+		f.cacheHitTotal,
+		f.learnDroppedTotal,
+		f.learnSkippedTotal,
+		f.learnCoalescedTotal,
+		f.learnInflight,
+		f.cacheEvictionTotal,
 	} {
 		if err := r.Register(collector); err != nil {
 			return err

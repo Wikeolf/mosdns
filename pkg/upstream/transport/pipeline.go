@@ -24,6 +24,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
+
 	"go.uber.org/zap"
 )
 
@@ -73,12 +75,27 @@ func NewPipelineTransport(opt PipelineOpts) *PipelineTransport {
 func (t *PipelineTransport) ExchangeContext(ctx context.Context, m []byte) (*[]byte, error) {
 	const maxRetry = 2
 	retry := 0
+	bounded := query_context.IsBoundedWork(ctx)
 	for {
-		dc, isNewConn, err := t.getReservedExchanger()
+		if bounded && ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		dc, isNewConn, dialDone, err := t.getReservedExchanger(bounded)
 		if err != nil {
+			if bounded && dialDone != nil {
+				<-dialDone
+			}
 			return nil, err
 		}
 		r, err := dc.ExchangeReserved(ctx, m)
+		// A new pooled connection's dial can outlive an early canceled
+		// reservation. The bounded caller that initiated it waits for the
+		// dial to finish rather than repeatedly releasing work slots and
+		// spawning new dials. Never close the shared connection, as other
+		// callers may already be using it.
+		if bounded && dialDone != nil {
+			<-dialDone
+		}
 		if err != nil {
 			// Reused connection may not stable.
 			// Try to re-send this query if it failed on a reused connection.
@@ -107,7 +124,7 @@ func (t *PipelineTransport) Close() error {
 	return nil
 }
 
-func (t *PipelineTransport) getReservedExchanger() (_ ReservedExchanger, isNewConn bool, err error) {
+func (t *PipelineTransport) getReservedExchanger(bounded bool) (_ ReservedExchanger, isNewConn bool, dialDone <-chan struct{}, err error) {
 	t.m.Lock()
 	if t.closed {
 		err = ErrClosedTransport
@@ -136,9 +153,10 @@ func (t *PipelineTransport) getReservedExchanger() (_ ReservedExchanger, isNewCo
 
 	// Dial a new connection
 	if rxc == nil {
-		c := newLazyDnsConn(t.dialFunc, t.dialTimeout, t.maxLazyConnQueue, t.logger)
+		c := newLazyDnsConn(t.dialFunc, t.dialTimeout, t.maxLazyConnQueue, t.logger, bounded)
 		rxc, _ = c.ReserveNewQuery() // ignore the closed error for new lazy connection
 		isNewConn = true
+		dialDone = c.dialWorkerDone
 		t.conns[c] = struct{}{}
 	}
 	t.m.Unlock()
@@ -147,5 +165,5 @@ func (t *PipelineTransport) getReservedExchanger() (_ ReservedExchanger, isNewCo
 		isNewConn = false
 		err = ErrNewConnCannotReserveQueryExchanger
 	}
-	return rxc, isNewConn, err
+	return rxc, isNewConn, dialDone, err
 }

@@ -195,7 +195,10 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 		return next.ExecNext(ctx, qCtx)
 	}
 
-	cachedResp, lazyHit := getRespFromCache(msgKey, c.backend, c.args.LazyCacheTTL > 0, expiredMsgTtl)
+	// Bounded learning work cannot serve stale data as a fresh observation
+	// or start an unaccounted, detached lazy refresh. On an expired entry,
+	// proceed as a synchronous cache miss using the caller's context.
+	cachedResp, lazyHit := getRespFromCache(msgKey, c.backend, c.args.LazyCacheTTL > 0 && !query_context.IsBoundedWork(ctx), expiredMsgTtl)
 	if lazyHit {
 		c.lazyHitTotal.Inc()
 		c.doLazyUpdate(msgKey, qCtx, next)

@@ -22,12 +22,10 @@ package domain_set
 import (
 	"bytes"
 	"fmt"
-	"os"
-	"sync"
-
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/domain"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider"
+	"os"
 )
 
 const PluginType = "domain_set"
@@ -51,52 +49,18 @@ type Args struct {
 }
 
 var _ data_provider.DomainMatcherProvider = (*DomainSet)(nil)
-var _ data_provider.WriteableDomainMatcherProvider = (*DomainSet)(nil)
 
 type DomainSet struct {
-	mg   []domain.Matcher[struct{}]
-	lock sync.RWMutex
+	mg []domain.Matcher[struct{}]
 }
 
 func (d *DomainSet) GetDomainMatcher() domain.Matcher[struct{}] {
-	d.lock.RLock()
-	defer d.lock.RUnlock()
 	return MatcherGroup(d.mg)
-}
-
-// Len 返回域名集合中的域名数量总和
-func (d *DomainSet) Len() int {
-	d.lock.RLock()
-	defer d.lock.RUnlock()
-
-	total := 0
-	for _, m := range d.mg {
-		// 尝试获取匹配器的长度
-		if lenGetter, ok := m.(interface{ Len() int }); ok {
-			total += lenGetter.Len()
-		}
-	}
-	return total
-}
-
-func (d *DomainSet) Add(exps []string, m *domain.MixMatcher[struct{}]) error {
-	d.lock.Lock()
-	defer d.lock.Unlock()
-
-	if err := LoadExps(exps, m); err != nil {
-		return err
-	}
-	if m.Len() > 0 {
-		d.mg = append(d.mg, m)
-	}
-	return nil
 }
 
 // NewDomainSet inits a DomainSet from given args.
 func NewDomainSet(bp *coremain.BP, args *Args) (*DomainSet, error) {
-	ds := &DomainSet{
-		lock: sync.RWMutex{},
-	}
+	ds := &DomainSet{}
 
 	m := domain.NewDomainMixMatcher()
 	if err := LoadExpsAndFiles(args.Exps, args.Files, m); err != nil {

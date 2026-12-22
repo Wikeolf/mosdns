@@ -27,10 +27,12 @@ import (
 	"io"
 	"net/http"
 	urlpkg "net/url"
+	"sync"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
+	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
@@ -45,6 +47,7 @@ var nopLogger = zap.NewNop()
 // Upstream is a DNS-over-HTTPS (RFC 8484) upstream.
 type Upstream struct {
 	rt          http.RoundTripper
+	boundedRT   http.RoundTripper
 	logger      *zap.Logger // non-nil
 	urlTemplate *urlpkg.URL
 	reqTemplate *http.Request
@@ -64,10 +67,57 @@ func NewUpstream(endPoint string, rt http.RoundTripper, logger *zap.Logger) (*Up
 	}
 	return &Upstream{
 		rt:          rt,
+		boundedRT:   rt,
 		logger:      logger,
 		urlTemplate: req.URL,
 		reqTemplate: req,
 	}, nil
+}
+
+// SetBoundedTransport configures an optional dedicated transport for bounded
+// requests. It must be called before publishing the upstream.
+func (u *Upstream) SetBoundedTransport(rt http.RoundTripper) {
+	u.boundedRT = rt
+}
+
+type dialScopeKey struct{}
+
+type dialScope struct {
+	ctx    context.Context
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
+}
+
+// BeginBoundedDial joins an HTTP transport dial to the original bounded
+// request even if net/http detached its cancellation signal. Call finish
+// after the entire dial (including any TLS handshake) has returned.
+func BeginBoundedDial(ctx context.Context) (context.Context, func(), error) {
+	scope, _ := ctx.Value(dialScopeKey{}).(*dialScope)
+	if scope == nil {
+		return ctx, func() {}, nil
+	}
+	scope.mu.Lock()
+	if scope.closed {
+		scope.mu.Unlock()
+		return nil, nil, context.Canceled
+	}
+	scope.wg.Add(1)
+	scope.mu.Unlock()
+	dialCtx, cancel := context.WithCancel(scope.ctx)
+	stop := context.AfterFunc(ctx, cancel)
+	return dialCtx, func() {
+		stop()
+		cancel()
+		scope.wg.Done()
+	}, nil
+}
+
+func (s *dialScope) close() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	s.wg.Wait()
 }
 
 var (
@@ -97,6 +147,24 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q []byte) (*[]byte, erro
 	// Padding characters for base64url MUST NOT be included.
 	// See: https://tools.ietf.org/html/rfc8484#section-6.
 	base64.RawURLEncoding.Encode(queryBuf[p:], wire)
+
+	// Background learning must hold its concurrency slot until the HTTP
+	// request and response body have been released. Preserve the historic
+	// detached request for ordinary callers to retain connection reuse.
+	if query_context.IsBoundedWork(ctx) {
+		ctx, cancel := context.WithTimeout(ctx, defaultDoHTimeout)
+		scope := &dialScope{ctx: ctx}
+		defer func() {
+			cancel()
+			scope.close()
+		}()
+		ctx = context.WithValue(ctx, dialScopeKey{}, scope)
+		r, err := u.exchange(ctx, utils.BytesToStringUnsafe(queryBuf))
+		if r != nil {
+			binary.BigEndian.PutUint16(*r, binary.BigEndian.Uint16(q))
+		}
+		return r, err
+	}
 
 	type res struct {
 		r   *[]byte
@@ -136,7 +204,11 @@ func (u *Upstream) exchange(ctx context.Context, dnsQuery string) (*[]byte, erro
 	req.URL = new(urlpkg.URL)
 	*req.URL = *u.urlTemplate
 	req.URL.RawQuery = dnsQuery
-	resp, err := u.rt.RoundTrip(req)
+	rt := u.rt
+	if query_context.IsBoundedWork(ctx) {
+		rt = u.boundedRT
+	}
+	resp, err := rt.RoundTrip(req)
 	if err != nil {
 		return nil, fmt.Errorf("http request failed: %w", err)
 	}

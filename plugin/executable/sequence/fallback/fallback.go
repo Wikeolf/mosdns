@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/coremain"
@@ -108,38 +109,79 @@ func (f *fallback) Exec(ctx context.Context, qCtx *query_context.Context) error 
 }
 
 func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) error {
-	respChan := make(chan *dns.Msg, 2) // resp could be nil.
+	bounded := query_context.IsBoundedWork(ctx)
+	var wg sync.WaitGroup
+	if bounded {
+		// The learning worker owns the budget for both branches. Cancel and
+		// join them before handing that budget back to the caller.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer func() { cancel(); wg.Wait() }()
+		wg.Add(2)
+	}
+	type result struct {
+		response    *dns.Msg
+		upstreamOpt *dns.OPT
+		respOpt     *dns.OPT
+	}
+	respChan := make(chan result, 2)
+	makeResult := func(q *query_context.Context) result {
+		r := result{response: q.R()}
+		if bounded && r.response != nil {
+			r.response = r.response.Copy()
+			if opt := q.UpstreamOpt(); opt != nil {
+				r.upstreamOpt = dns.Copy(opt).(*dns.OPT)
+			}
+			if opt := q.RespOpt(); opt != nil {
+				r.respOpt = dns.Copy(opt).(*dns.OPT)
+			}
+		}
+		return r
+	}
 	primFailed := make(chan struct{})
 	primDone := make(chan struct{})
 
 	// primary goroutine.
 	qCtxP := qCtx.Copy()
 	go func() {
+		if bounded {
+			defer wg.Done()
+		}
 		qCtx := qCtxP
 		ctx, cancel := makeDdlCtx(ctx, defaultParallelTimeout)
 		defer cancel()
 		err := f.primary.Exec(ctx, qCtx)
-		if err != nil {
+		if err != nil && !bounded {
 			f.logger.Warn("primary error", qCtx.InfoField(), zap.Error(err))
 		}
 
 		r := qCtx.R()
 		if err != nil || r == nil {
 			close(primFailed)
-			respChan <- nil
+			respChan <- result{}
 		} else {
 			close(primDone)
-			respChan <- r
+			respChan <- makeResult(qCtx)
 		}
 	}()
 
 	// Secondary goroutine.
 	qCtxS := qCtx.Copy()
 	go func() {
+		if bounded {
+			defer wg.Done()
+		}
 		timer := pool.GetTimer(f.fastFallbackDuration)
 		defer pool.ReleaseTimer(timer)
 		if !f.alwaysStandby { // not always standby, wait here.
+			// A nil done channel preserves the original foreground wait.
+			var done <-chan struct{}
+			if bounded {
+				done = ctx.Done()
+			}
 			select {
+			case <-done:
+				return
 			case <-primDone: // primary is done, no need to exec this.
 				return
 			case <-primFailed: // primary failed
@@ -150,10 +192,15 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 		qCtx := qCtxS
 		ctx, cancel := makeDdlCtx(ctx, defaultParallelTimeout)
 		defer cancel()
+		if bounded && ctx.Err() != nil {
+			return
+		}
 		err := f.secondary.Exec(ctx, qCtx)
 		if err != nil {
-			f.logger.Warn("secondary error", qCtx.InfoField(), zap.Error(err))
-			respChan <- nil
+			if !bounded {
+				f.logger.Warn("secondary error", qCtx.InfoField(), zap.Error(err))
+			}
+			respChan <- result{}
 			return
 		}
 
@@ -167,7 +214,7 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 			case <-timer.C: // or timed out.
 			}
 		}
-		respChan <- r
+		respChan <- makeResult(qCtx)
 	}()
 
 	for i := 0; i < 2; i++ {
@@ -175,10 +222,23 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case r := <-respChan:
-			if r == nil { // One of goroutines finished but failed.
+			if bounded && ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			if r.response == nil { // One of goroutines finished but failed.
 				continue
 			}
-			qCtx.SetResponse(r)
+			if bounded {
+				// SetResponse extracts the upstream OPT. Restore it from
+				// the selected branch, without replacing request state.
+				if r.upstreamOpt != nil {
+					r.response.Extra = append(r.response.Extra, r.upstreamOpt)
+				}
+				if opt := qCtx.RespOpt(); opt != nil && r.respOpt != nil {
+					*opt = *r.respOpt
+				}
+			}
+			qCtx.SetResponse(r.response)
 			return nil
 		}
 	}
@@ -191,6 +251,9 @@ func makeDdlCtx(ctx context.Context, timeout time.Duration) (context.Context, fu
 	ddl, ok := ctx.Deadline()
 	if !ok {
 		ddl = time.Now().Add(timeout)
+	}
+	if query_context.IsBoundedWork(ctx) {
+		return context.WithDeadline(ctx, ddl)
 	}
 	return context.WithDeadline(context.Background(), ddl)
 }
